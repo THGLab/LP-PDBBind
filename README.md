@@ -29,6 +29,19 @@ df_train = df[(df['new_split'] == 'train') & df.CL1 & ~df.covalent]
 ```
 Only the meta-information (including pdbid, category, clean levels, whether is covalent, ligand SMILES strings, protein sequence, binding affinity values, etc.) are present in the csv file. Users need to download the prepared structure files (.pdb format for the proteins and .sdf/.mol2 format for the ligands) from the [PDBBind website](http://www.pdbbind.org.cn/download.php).
 
+#### Update: Cross-category protein leakage fix
+In the original dataset creation pipeline, pairwise protein sequence similarities were computed only within coarse-grained functional categories parsed from PDB `HEADER` annotations (assuming zero similarity across categories). Due to PDB header naming ambiguities and multi-chain (`:`) sequence concatenation, some highly similar proteins across categories remained in the `train` split alongside `val`/`test`.
+
+`dataset/LP_PDBBind.csv` has been updated to remove all **759** violating training complexes (by clearing their `new_split` entries to empty/`NaN`, matching the previously discarded entries):
+* **741** training complexes with `> 0.5` global Needleman–Wunsch protein sequence identity (BLOSUM62, gap open `-10`, gap extend `-0.5`) to any `val` or `test` complex across all protein categories.
+* **18** additional training complexes sharing a 100% identical monomer chain (`>= 30` residues) with a `val` or `test` complex whose global alignment identity was lowered by multi-chain `:` concatenation.
+
+Updated split counts in `dataset/LP_PDBBind.csv` (`val` and `test` are unchanged):
+* `train`: **10,754** total (**6,824** CL1 non-covalent, **4,034** CL2 non-covalent, **2,083** CL3 non-covalent)
+* `val`: **2,422** total (**1,891** CL1 non-covalent, **958** CL2 non-covalent, **557** CL3 non-covalent)
+* `test`: **4,860** total (**4,250** CL1 non-covalent, **2,171** CL2 non-covalent, **1,348** CL3 non-covalent)
+* Discarded (`new_split` empty/`NaN`): **1,407** total (648 original + 759 removed)
+
 ### BDB2020+
 The compressed BDB2020+ dataset (`dataset/BDB2020+.tgz`) can be decompressed by:
 ```
@@ -58,17 +71,20 @@ Inside the `dataset_creation` folder there are multiple jupyter notebooks for th
 
 ### Required packages
 * pandas
-* rdkit 
+* numpy
+* rdkit
 * biopython
 
-### Notebook descriptions
+### Notebook and script descriptions
 * `prepare_info.ipynb`: Preparing the basic PDBBind dataset information. It downloads the PDBBind PDB files directly from RCSB to retain the header information, and extracts category, release year and resolution from the PDB files. Additionally, it extracts the SMILES strings for the ligands and the sequence of the proteins from the PDB files.
 
-* `calc_similarities.ipynb`: Extracting protein types from the categories, calculate pairwise ligand fingerprint similarities and pairwise protein sequence similarities.
+* `calc_similarities.ipynb`: Extracting protein types from the categories, calculate pairwise ligand fingerprint similarities and within-category pairwise protein sequence similarities.
 
-* `create_splitting.ipynb`: Creating the LP-PDBBind splitting of PDBBind dataset based on protein and sequence similarity.
+* `create_splitting.ipynb`: Creating the LP-PDBBind splitting of PDBBind dataset based on protein sequence and ligand similarity, including post-merge cross-category protein and ligand filtering to remove training complexes leaking into `val`/`test`.
 
-* `CL_filters`: Scripts for defining the three clean levels (CL1-CL3), and finding out covalent binders in PDBBind.
+* `filter_cross_category_leakage.py`: Standalone script (also called by `create_splitting.ipynb`) that performs all-vs-all cross-category global sequence alignment (`> 0.5` cutoff) and multi-chain exact monomer-chain checking (`>= 30` residues) between `train` and `val`/`test`, clearing `new_split` for violating training complexes (supports `--check-only` for verification).
+
+* `CL_filters.ipynb`: Scripts for defining the three clean levels (CL1-CL3), and finding out covalent binders in PDBBind.
 
 * `prepare_BDB2020+_dataset.ipynb`: Script for cleaning up the raw matched data in BindingDB and prepare the BDB2020+ dataset.
 
