@@ -29,18 +29,20 @@ df_train = df[(df['new_split'] == 'train') & df.CL1 & ~df.covalent]
 ```
 Only the meta-information (including pdbid, category, clean levels, whether is covalent, ligand SMILES strings, protein sequence, binding affinity values, etc.) are present in the csv file. Users need to download the prepared structure files (.pdb format for the proteins and .sdf/.mol2 format for the ligands) from the [PDBBind website](http://www.pdbbind.org.cn/download.php).
 
-#### Update: Cross-category protein leakage fix
-In the original dataset creation pipeline, pairwise protein sequence similarities were computed only within coarse-grained functional categories parsed from PDB `HEADER` annotations (assuming zero similarity across categories). Due to PDB header naming ambiguities and multi-chain (`:`) sequence concatenation, some highly similar proteins across categories remained in the `train` split alongside `val`/`test`.
+#### Update: Protein sequence leakage fix (`train` and `val`)
+In the original dataset creation pipeline, two issues allowed protein sequence similarity violations to remain in `train` and `val`:
+1. Pairwise protein sequence similarities were computed only within coarse-grained functional categories parsed from PDB `HEADER` annotations (assuming zero similarity across categories), allowing similar proteins under different PDB headers to leak across splits.
+2. During iterative `test`/`val` expansion, assigning `0.5 < sim <= 0.9` neighbors to `val` before `test` expansion finished left `val` complexes with `> 0.9` sequence identity to later-added `test` complexes; in addition, multi-chain (`:`) sequence concatenation could hide identical monomer chains under global alignment.
 
-`dataset/LP_PDBBind.csv` has been updated to remove all **759** violating training complexes (by clearing their `new_split` entries to empty/`NaN`, matching the previously discarded entries):
-* **741** training complexes with `> 0.5` global Needleman–Wunsch protein sequence identity (BLOSUM62, gap open `-10`, gap extend `-0.5`) to any `val` or `test` complex across all protein categories.
-* **18** additional training complexes sharing a 100% identical monomer chain (`>= 30` residues) with a `val` or `test` complex whose global alignment identity was lowered by multi-chain `:` concatenation.
+`dataset/LP_PDBBind.csv` has been updated to remove all **1,481** violating complexes (by clearing their `new_split` entries to empty/`NaN`, matching the 648 previously discarded entries):
+* **759** removed from `train`: **741** with `> 0.5` global Needleman–Wunsch protein sequence identity (BLOSUM62, gap open `-10`, gap extend `-0.5`) to any `val` or `test` complex across all protein categories, plus **18** sharing a 100% identical monomer chain (`>= 30` residues) hidden by `:` concatenation.
+* **722** removed from `val`: **601** with `> 0.9` global Needleman–Wunsch protein sequence identity to any `test` complex across all protein categories, plus **121** sharing a 100% identical monomer chain (`>= 30` residues) with a `test` complex hidden by `:` concatenation.
 
-Updated split counts in `dataset/LP_PDBBind.csv` (`val` and `test` are unchanged):
+Updated split counts in `dataset/LP_PDBBind.csv` (`test` is unchanged):
 * `train`: **10,754** total (**6,824** CL1 non-covalent, **4,034** CL2 non-covalent, **2,083** CL3 non-covalent)
-* `val`: **2,422** total (**1,891** CL1 non-covalent, **958** CL2 non-covalent, **557** CL3 non-covalent)
+* `val`: **1,700** total (**1,252** CL1 non-covalent, **612** CL2 non-covalent, **353** CL3 non-covalent)
 * `test`: **4,860** total (**4,250** CL1 non-covalent, **2,171** CL2 non-covalent, **1,348** CL3 non-covalent)
-* Discarded (`new_split` empty/`NaN`): **1,407** total (648 original + 759 removed)
+* Discarded (`new_split` empty/`NaN`): **2,129** total (648 original + 759 train + 722 val)
 
 ### BDB2020+
 The compressed BDB2020+ dataset (`dataset/BDB2020+.tgz`) can be decompressed by:
@@ -80,9 +82,9 @@ Inside the `dataset_creation` folder there are multiple jupyter notebooks for th
 
 * `calc_similarities.ipynb`: Extracting protein types from the categories, calculate pairwise ligand fingerprint similarities and within-category pairwise protein sequence similarities.
 
-* `create_splitting.ipynb`: Creating the LP-PDBBind splitting of PDBBind dataset based on protein sequence and ligand similarity, including post-merge cross-category protein and ligand filtering to remove training complexes leaking into `val`/`test`.
+* `create_splitting.ipynb`: Creating the LP-PDBBind splitting of PDBBind dataset based on protein sequence and ligand similarity, including complete `test` expansion prior to `val` assignment and post-merge cross-category protein and ligand filtering to remove `train` (`> 0.5` vs `val`/`test`) and `val` (`> 0.9` vs `test`) leakage.
 
-* `filter_cross_category_leakage.py`: Standalone script (also called by `create_splitting.ipynb`) that performs all-vs-all cross-category global sequence alignment (`> 0.5` cutoff) and multi-chain exact monomer-chain checking (`>= 30` residues) between `train` and `val`/`test`, clearing `new_split` for violating training complexes (supports `--check-only` for verification).
+* `filter_cross_category_leakage.py`: Standalone script (also called by `create_splitting.ipynb`) that performs all-vs-all cross-category global sequence alignment and multi-chain exact monomer-chain checking (`>= 30` residues) for both `train` (`> 0.5` vs `val`/`test`) and `val` (`> 0.9` vs `test`), clearing `new_split` for violating complexes (supports `--check-only` for verification).
 
 * `CL_filters.ipynb`: Scripts for defining the three clean levels (CL1-CL3), and finding out covalent binders in PDBBind.
 

@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
-"""Remove training complexes that leak protein sequence similarity to val/test.
+"""Remove train and val complexes that leak protein sequence similarity.
 
-In the original LP-PDBBind splitting pipeline, protein sequence similarities
-were computed only within coarse-grained functional categories parsed from PDB
-HEADER records, and cross-category pairs were assumed to have 0 similarity.
-Because the same protein can appear under different PDB HEADER annotations
-(e.g., 'hydrolase' vs 'serine protease' -> 'other', or 'lyase' vs
-'transferase'), this allowed complexes with >0.5 global sequence identity to
-remain in the training set. In addition, concatenating non-identical chains
-with ':' in multimeric entries can depress global alignment identity below 0.5
-even when two complexes share a 100% identical protein chain.
+Two sources of protein sequence leakage occurred in the original LP-PDBBind
+splitting pipeline:
+  1. Cross-category blindness: pairwise protein sequence similarities were
+     computed only within coarse-grained functional categories parsed from PDB
+     HEADER records (assuming zero similarity across categories). Because the
+     same protein can appear under different PDB headers, complexes with > 0.5
+     identity to val/test remained in train, and cross-category complexes with
+     > 0.9 identity to test remained in val.
+  2. Premature val assignment during iterative expansion & multi-chain ':'
+     concatenation: assigning 0.5 < sim <= 0.9 neighbors to val before test
+     expansion finished left same-category val complexes with > 0.9 identity to
+     later-added test complexes. In addition, concatenating non-identical chains
+     with ':' in multimeric entries can depress global alignment identity even
+     when two complexes share a 100% identical protein chain.
 
 This script performs an all-vs-all cross-split check across ALL protein
-categories between `train` and `val`/`test`, removing any `train` complex
-(by clearing `new_split` to NaN/empty, matching previously discarded entries)
-that either:
-  1. Has global Needleman-Wunsch sequence identity > `cutoff` (default 0.5,
-     BLOSUM62, gap open -10, gap extend -0.5, dropping ':' chain separators)
-     to any `val` or `test` complex, or
-  2. Shares an exact monomer chain (length >= `min_chain_len`, default 30)
-     with any `val` or `test` complex.
+categories, clearing `new_split` to NaN/empty (matching previously discarded
+entries) for:
+  - Any `train` complex with global Needleman-Wunsch sequence identity >
+    `train_cutoff` (default 0.5, BLOSUM62, gap open -10, gap extend -0.5,
+    dropping ':' separators) OR an exact monomer chain (>= `min_chain_len`,
+    default 30 aa) shared with any `val` or `test` complex.
+  - Any `val` complex with global Needleman-Wunsch sequence identity >
+    `val_test_cutoff` (default 0.9) OR an exact monomer chain
+    (>= `min_chain_len`, default 30 aa) shared with any `test` complex.
 
 Usage:
     python dataset_creation/filter_cross_category_leakage.py \\
@@ -33,7 +39,7 @@ import argparse
 import os
 from collections import Counter
 from multiprocessing import Pool
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -47,11 +53,11 @@ _FALLBACK_IDX = _AA_INDEX["X"]
 
 # Worker-process globals initialized via `_init_worker`
 _W_ALIGNER: Optional[Align.PairwiseAligner] = None
-_W_EVAL_SEQS: List[str] = []
-_W_EVAL_PDBS: List[str] = []
-_W_EVAL_SPLITS: List[str] = []
-_W_EVAL_COUNTS: Optional[np.ndarray] = None
-_W_EVAL_LENS: Optional[np.ndarray] = None
+_W_TARGET_SEQS: List[str] = []
+_W_TARGET_PDBS: List[str] = []
+_W_TARGET_SPLITS: List[str] = []
+_W_TARGET_COUNTS: Optional[np.ndarray] = None
+_W_TARGET_LENS: Optional[np.ndarray] = None
 _W_CUTOFF: float = 0.5
 
 
@@ -89,28 +95,28 @@ def _sanitize_seq(raw_seq: str) -> str:
 
 
 def _init_worker(
-    eval_pdbs: List[str],
-    eval_splits: List[str],
-    eval_seqs: List[str],
-    eval_counts: np.ndarray,
-    eval_lens: np.ndarray,
+    target_pdbs: List[str],
+    target_splits: List[str],
+    target_seqs: List[str],
+    target_counts: np.ndarray,
+    target_lens: np.ndarray,
     cutoff: float,
 ) -> None:
-    global _W_ALIGNER, _W_EVAL_PDBS, _W_EVAL_SPLITS, _W_EVAL_SEQS
-    global _W_EVAL_COUNTS, _W_EVAL_LENS, _W_CUTOFF
+    global _W_ALIGNER, _W_TARGET_PDBS, _W_TARGET_SPLITS, _W_TARGET_SEQS
+    global _W_TARGET_COUNTS, _W_TARGET_LENS, _W_CUTOFF
     _W_ALIGNER = _build_aligner()
-    _W_EVAL_PDBS = eval_pdbs
-    _W_EVAL_SPLITS = eval_splits
-    _W_EVAL_SEQS = eval_seqs
-    _W_EVAL_COUNTS = eval_counts
-    _W_EVAL_LENS = eval_lens
+    _W_TARGET_PDBS = target_pdbs
+    _W_TARGET_SPLITS = target_splits
+    _W_TARGET_SEQS = target_seqs
+    _W_TARGET_COUNTS = target_counts
+    _W_TARGET_LENS = target_lens
     _W_CUTOFF = cutoff
 
 
-def _check_train_chunk(
+def _check_source_chunk(
     chunk: Sequence[Tuple[str, str, np.ndarray]]
 ) -> List[Tuple[str, str, str, float, str]]:
-    """Return violations for a chunk of unique (train_seq_key, seq, counts).
+    """Return violations for a chunk of unique (seq_key, seq, counts).
 
     Uses two mathematically exact (zero false negative) upper bounds before
     running Needleman-Wunsch alignment:
@@ -118,11 +124,11 @@ def _check_train_chunk(
       2. AA composition: sum_a min(c1[a], c2[a]) / max(L1, L2) > cutoff
     """
     assert _W_ALIGNER is not None
-    assert _W_EVAL_COUNTS is not None
-    assert _W_EVAL_LENS is not None
+    assert _W_TARGET_COUNTS is not None
+    assert _W_TARGET_LENS is not None
 
-    eval_counts = _W_EVAL_COUNTS
-    eval_lens = _W_EVAL_LENS
+    target_counts = _W_TARGET_COUNTS
+    target_lens = _W_TARGET_LENS
     cutoff = _W_CUTOFF
     results: List[Tuple[str, str, str, float, str]] = []
 
@@ -132,14 +138,14 @@ def _check_train_chunk(
             continue
 
         # Exact upper bound 1: length ratio
-        max_lens = np.maximum(eval_lens, seq_len)
-        min_lens = np.minimum(eval_lens, seq_len)
+        max_lens = np.maximum(target_lens, seq_len)
+        min_lens = np.minimum(target_lens, seq_len)
         cand_idx = np.flatnonzero(min_lens > cutoff * max_lens)
         if cand_idx.size == 0:
             continue
 
         # Exact upper bound 2: amino-acid multiset intersection
-        common = np.minimum(eval_counts[cand_idx], counts).sum(axis=1)
+        common = np.minimum(target_counts[cand_idx], counts).sum(axis=1)
         upper_bound = common / max_lens[cand_idx]
         keep = upper_bound > cutoff
         cand_idx = cand_idx[keep]
@@ -152,11 +158,11 @@ def _check_train_chunk(
         best_pdb = ""
         best_split = ""
         for idx in cand_idx[order]:
-            ident = _global_identity(_W_ALIGNER, seq, _W_EVAL_SEQS[idx])
+            ident = _global_identity(_W_ALIGNER, seq, _W_TARGET_SEQS[idx])
             if ident > best_id:
                 best_id = ident
-                best_pdb = _W_EVAL_PDBS[idx]
-                best_split = _W_EVAL_SPLITS[idx]
+                best_pdb = _W_TARGET_PDBS[idx]
+                best_split = _W_TARGET_SPLITS[idx]
             if best_id > cutoff:
                 # Found a confirmed violation; stop early for this unique sequence
                 break
@@ -167,98 +173,100 @@ def _check_train_chunk(
     return results
 
 
-def find_violating_train_pdbs(
+def _find_violating_source_pdbs(
     df: pd.DataFrame,
-    cutoff: float = 0.5,
+    source_split: str,
+    target_splits: Sequence[str],
+    cutoff: float,
     min_chain_len: int = 30,
     workers: Optional[int] = None,
 ) -> pd.DataFrame:
-    """Identify all `train` complexes leaking sequence similarity to `val`/`test`.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        LP-PDBBind DataFrame indexed by PDB ID with `seq` and `new_split` columns.
-    cutoff : float
-        Maximum allowed global sequence identity between `train` and `val`/`test`.
-    min_chain_len : int
-        Minimum length for exact monomer-chain matching across `:`-separated
-        multimeric sequences. Set to 0 to disable exact-chain checking.
-    workers : int, optional
-        Number of worker processes. Defaults to `os.cpu_count() or 1`.
-
-    Returns
-    -------
-    pd.DataFrame
-        Table of violating train PDB IDs with columns
-        `['train_pdb', 'matched_pdb', 'matched_split', 'identity', 'reason']`.
-    """
-    train_df = df[df["new_split"] == "train"]
-    eval_df = df[df["new_split"].isin(["val", "test"])]
+    """Identify all complexes in `source_split` leaking to `target_splits`."""
+    source_df = df[df["new_split"] == source_split]
+    target_df = df[df["new_split"].isin(target_splits)]
 
     # Deduplicate sequences on both sides to avoid redundant identical alignments
-    eval_seq_to_rep: Dict[str, Tuple[str, str]] = {}
-    eval_chain_to_rep: Dict[str, Tuple[str, str]] = {}
-    for pdb, row in eval_df.iterrows():
+    target_seq_to_rep: Dict[str, Tuple[str, str]] = {}
+    target_chain_to_rep: Dict[str, Tuple[str, str]] = {}
+    for pdb, row in target_df.iterrows():
         raw_seq = "" if pd.isna(row["seq"]) else str(row["seq"])
         clean_seq = _sanitize_seq(raw_seq)
         split = str(row["new_split"])
-        if clean_seq and clean_seq not in eval_seq_to_rep:
-            eval_seq_to_rep[clean_seq] = (str(pdb), split)
+        if clean_seq and clean_seq not in target_seq_to_rep:
+            target_seq_to_rep[clean_seq] = (str(pdb), split)
         if min_chain_len > 0 and raw_seq:
             for chain in raw_seq.split(":"):
-                if len(chain) >= min_chain_len and chain not in eval_chain_to_rep:
-                    eval_chain_to_rep[chain] = (str(pdb), split)
+                if len(chain) >= min_chain_len and chain not in target_chain_to_rep:
+                    target_chain_to_rep[chain] = (str(pdb), split)
 
-    eval_seqs = list(eval_seq_to_rep.keys())
-    eval_pdbs = [eval_seq_to_rep[s][0] for s in eval_seqs]
-    eval_splits = [eval_seq_to_rep[s][1] for s in eval_seqs]
-    eval_counts = np.vstack([_seq_to_counts(s) for s in eval_seqs]) if eval_seqs else np.zeros((0, len(_AA_ALPHABET)), dtype=np.int32)
-    eval_lens = np.array([len(s) for s in eval_seqs], dtype=np.int32)
+    target_seqs = list(target_seq_to_rep.keys())
+    target_pdbs = [target_seq_to_rep[s][0] for s in target_seqs]
+    target_split_labels = [target_seq_to_rep[s][1] for s in target_seqs]
+    target_counts = (
+        np.vstack([_seq_to_counts(s) for s in target_seqs])
+        if target_seqs
+        else np.zeros((0, len(_AA_ALPHABET)), dtype=np.int32)
+    )
+    target_lens = np.array([len(s) for s in target_seqs], dtype=np.int32)
 
-    train_seq_groups: Dict[str, List[str]] = {}
-    for pdb, row in train_df.iterrows():
+    source_seq_groups: Dict[str, List[str]] = {}
+    for pdb, row in source_df.iterrows():
         raw_seq = "" if pd.isna(row["seq"]) else str(row["seq"])
         clean_seq = _sanitize_seq(raw_seq)
         if clean_seq:
-            train_seq_groups.setdefault(clean_seq, []).append(str(pdb))
+            source_seq_groups.setdefault(clean_seq, []).append(str(pdb))
 
     # Step 1: Global Needleman-Wunsch check across all categories
-    unique_train_items = [
-        (seq, seq, _seq_to_counts(seq)) for seq in train_seq_groups.keys()
+    unique_source_items = [
+        (seq, seq, _seq_to_counts(seq)) for seq in source_seq_groups.keys()
     ]
     n_workers = workers if workers is not None else (os.cpu_count() or 1)
-    n_workers = max(1, min(n_workers, len(unique_train_items) or 1))
+    n_workers = max(1, min(n_workers, len(unique_source_items) or 1))
 
     seq_violations: Dict[str, Tuple[str, str, float, str]] = {}
-    if unique_train_items and eval_seqs:
+    if unique_source_items and target_seqs:
         if n_workers == 1:
-            _init_worker(eval_pdbs, eval_splits, eval_seqs, eval_counts, eval_lens, cutoff)
-            for seq_key, mpdb, msplit, ident, reason in _check_train_chunk(unique_train_items):
+            _init_worker(
+                target_pdbs,
+                target_split_labels,
+                target_seqs,
+                target_counts,
+                target_lens,
+                cutoff,
+            )
+            for seq_key, mpdb, msplit, ident, reason in _check_source_chunk(unique_source_items):
                 seq_violations[seq_key] = (mpdb, msplit, ident, reason)
         else:
-            chunk_size = max(1, (len(unique_train_items) + n_workers * 4 - 1) // (n_workers * 4))
+            chunk_size = max(1, (len(unique_source_items) + n_workers * 4 - 1) // (n_workers * 4))
             chunks = [
-                unique_train_items[i : i + chunk_size]
-                for i in range(0, len(unique_train_items), chunk_size)
+                unique_source_items[i : i + chunk_size]
+                for i in range(0, len(unique_source_items), chunk_size)
             ]
             with Pool(
                 processes=n_workers,
                 initializer=_init_worker,
-                initargs=(eval_pdbs, eval_splits, eval_seqs, eval_counts, eval_lens, cutoff),
+                initargs=(
+                    target_pdbs,
+                    target_split_labels,
+                    target_seqs,
+                    target_counts,
+                    target_lens,
+                    cutoff,
+                ),
             ) as pool:
-                for chunk_res in pool.imap_unordered(_check_train_chunk, chunks):
+                for chunk_res in pool.imap_unordered(_check_source_chunk, chunks):
                     for seq_key, mpdb, msplit, ident, reason in chunk_res:
                         seq_violations[seq_key] = (mpdb, msplit, ident, reason)
 
     records: List[Dict[str, object]] = []
-    flagged_train_pdbs = set()
+    flagged_pdbs = set()
     for seq_key, (mpdb, msplit, ident, reason) in seq_violations.items():
-        for tpdb in train_seq_groups[seq_key]:
-            flagged_train_pdbs.add(tpdb)
+        for spdb in source_seq_groups[seq_key]:
+            flagged_pdbs.add(spdb)
             records.append(
                 {
-                    "train_pdb": tpdb,
+                    "pdb": spdb,
+                    "removed_from_split": source_split,
                     "matched_pdb": mpdb,
                     "matched_split": msplit,
                     "identity": round(ident, 4),
@@ -267,19 +275,20 @@ def find_violating_train_pdbs(
             )
 
     # Step 2: Exact monomer-chain check for multi-chain ':' entries
-    if min_chain_len > 0 and eval_chain_to_rep:
-        for pdb, row in train_df.iterrows():
-            tpdb = str(pdb)
-            if tpdb in flagged_train_pdbs:
+    if min_chain_len > 0 and target_chain_to_rep:
+        for pdb, row in source_df.iterrows():
+            spdb = str(pdb)
+            if spdb in flagged_pdbs:
                 continue
             raw_seq = "" if pd.isna(row["seq"]) else str(row["seq"])
             for chain in raw_seq.split(":"):
-                if len(chain) >= min_chain_len and chain in eval_chain_to_rep:
-                    mpdb, msplit = eval_chain_to_rep[chain]
-                    flagged_train_pdbs.add(tpdb)
+                if len(chain) >= min_chain_len and chain in target_chain_to_rep:
+                    mpdb, msplit = target_chain_to_rep[chain]
+                    flagged_pdbs.add(spdb)
                     records.append(
                         {
-                            "train_pdb": tpdb,
+                            "pdb": spdb,
+                            "removed_from_split": source_split,
                             "matched_pdb": mpdb,
                             "matched_split": msplit,
                             "identity": 1.0,
@@ -290,29 +299,79 @@ def find_violating_train_pdbs(
 
     return pd.DataFrame(
         records,
-        columns=["train_pdb", "matched_pdb", "matched_split", "identity", "reason"],
+        columns=[
+            "pdb",
+            "removed_from_split",
+            "matched_pdb",
+            "matched_split",
+            "identity",
+            "reason",
+        ],
     )
 
 
-def remove_leaked_train_complexes(
+def find_violating_train_pdbs(
     df: pd.DataFrame,
     cutoff: float = 0.5,
     min_chain_len: int = 30,
     workers: Optional[int] = None,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Return a copy of `df` with violating train entries cleared in `new_split`."""
-    violations = find_violating_train_pdbs(
-        df, cutoff=cutoff, min_chain_len=min_chain_len, workers=workers
+) -> pd.DataFrame:
+    """Identify all `train` complexes leaking sequence similarity to `val`/`test`."""
+    return _find_violating_source_pdbs(
+        df,
+        source_split="train",
+        target_splits=("val", "test"),
+        cutoff=cutoff,
+        min_chain_len=min_chain_len,
+        workers=workers,
     )
+
+
+def find_violating_val_pdbs(
+    df: pd.DataFrame,
+    cutoff: float = 0.9,
+    min_chain_len: int = 30,
+    workers: Optional[int] = None,
+) -> pd.DataFrame:
+    """Identify all `val` complexes leaking sequence similarity to `test`."""
+    return _find_violating_source_pdbs(
+        df,
+        source_split="val",
+        target_splits=("test",),
+        cutoff=cutoff,
+        min_chain_len=min_chain_len,
+        workers=workers,
+    )
+
+
+def remove_leaked_complexes(
+    df: pd.DataFrame,
+    train_cutoff: float = 0.5,
+    val_test_cutoff: float = 0.9,
+    min_chain_len: int = 30,
+    workers: Optional[int] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Clear `new_split` for violating `train` (vs val/test) and `val` (vs test) entries."""
+    train_viol = find_violating_train_pdbs(
+        df, cutoff=train_cutoff, min_chain_len=min_chain_len, workers=workers
+    )
+    val_viol = find_violating_val_pdbs(
+        df, cutoff=val_test_cutoff, min_chain_len=min_chain_len, workers=workers
+    )
+    violations = pd.concat([train_viol, val_viol], ignore_index=True)
+
     cleaned = df.copy()
     if not violations.empty:
-        cleaned.loc[violations["train_pdb"].values, "new_split"] = np.nan
+        cleaned.loc[violations["pdb"].values, "new_split"] = np.nan
     return cleaned, violations
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Filter cross-category protein sequence leakage from LP-PDBBind train split."
+        description=(
+            "Filter protein sequence leakage from LP-PDBBind train (vs val/test) "
+            "and val (vs test) splits across all protein categories."
+        )
     )
     parser.add_argument(
         "--input",
@@ -325,10 +384,18 @@ def main() -> None:
         help="Path to write filtered CSV (defaults to overwriting --input unless --check-only)",
     )
     parser.add_argument(
+        "--train-cutoff",
         "--cutoff",
+        dest="train_cutoff",
         type=float,
         default=0.5,
         help="Maximum allowed global sequence identity between train and val/test (default: 0.5)",
+    )
+    parser.add_argument(
+        "--val-test-cutoff",
+        type=float,
+        default=0.9,
+        help="Maximum allowed global sequence identity between val and test (default: 0.9)",
     )
     parser.add_argument(
         "--min-chain-len",
@@ -345,7 +412,7 @@ def main() -> None:
     parser.add_argument(
         "--save-violations",
         default=None,
-        help="Optional path to save the CSV of removed train complexes",
+        help="Optional path to save the CSV of removed train/val complexes",
     )
     parser.add_argument(
         "--check-only",
@@ -356,17 +423,23 @@ def main() -> None:
 
     df = pd.read_csv(args.input, index_col=0)
     before_counts = df["new_split"].value_counts(dropna=False).to_dict()
-    cleaned, violations = remove_leaked_train_complexes(
+    cleaned, violations = remove_leaked_complexes(
         df,
-        cutoff=args.cutoff,
+        train_cutoff=args.train_cutoff,
+        val_test_cutoff=args.val_test_cutoff,
         min_chain_len=args.min_chain_len,
         workers=args.workers,
     )
 
-    reason_counts = Counter(violations["reason"]) if not violations.empty else Counter()
-    print(f"Found {len(violations)} violating train complexes:")
-    print(f"  - global identity > {args.cutoff}: {reason_counts.get('global_identity', 0)}")
-    print(f"  - exact chain (>= {args.min_chain_len} aa): {reason_counts.get('exact_chain', 0)}")
+    print(f"Found {len(violations)} total violating complexes:")
+    for split, cutoff in [("train", args.train_cutoff), ("val", args.val_test_cutoff)]:
+        sub = violations[violations["removed_from_split"] == split]
+        rc = Counter(sub["reason"]) if not sub.empty else Counter()
+        print(
+            f"  - {split}: {len(sub)} total "
+            f"(global identity > {cutoff}: {rc.get('global_identity', 0)}, "
+            f"exact chain >= {args.min_chain_len} aa: {rc.get('exact_chain', 0)})"
+        )
 
     if args.save_violations:
         violations.to_csv(args.save_violations, index=False)
@@ -375,7 +448,7 @@ def main() -> None:
     if args.check_only:
         if len(violations) > 0:
             raise SystemExit(1)
-        print("Check passed: 0 leaking train complexes.")
+        print("Check passed: 0 leaking train or val complexes.")
         return
 
     out_path = args.output or args.input
